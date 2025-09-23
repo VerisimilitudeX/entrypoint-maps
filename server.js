@@ -10,6 +10,7 @@ const morgan = require('morgan');
 const dotenv = require('dotenv');
 const http = require('http');
 const https = require('https');
+const { spawn } = require('child_process');
 
 dotenv.config();
 
@@ -29,7 +30,35 @@ const AUTH_TOKEN = process.env.AUTH_TOKEN || '';
 const TRUST_PROXY = process.env.TRUST_PROXY || '1';
 // Fallback bbox size in meters when geocoder does not return bounding box
 const DEFAULT_BBOX_METERS = Number(process.env.DEFAULT_BBOX_METERS || 60);
+const ENTRYPOINT_DIR = path.resolve(__dirname, 'entrypoint');
+const CNN_ENABLE = String(process.env.CNN_ENABLE || '1') !== '0';
+const CNN_IMG_SIZE = Number(process.env.CNN_IMG_SIZE || process.env.CNN_IMAGE_SIZE || 512);
+const CNN_ZOOM = Number(process.env.CNN_ZOOM || 19);
+const CNN_PAD = Number(process.env.CNN_PAD || 0.1);
+const CNN_WEIGHTS = process.env.CNN_WEIGHTS || path.join(ENTRYPOINT_DIR, 'checkpoints', 'best.pt');
+const CNN_TIMEOUT_MS = Number(process.env.CNN_TIMEOUT_MS || 20000);
 
+function detectPythonBin() {
+  if (process.env.ENTRYPOINT_PYTHON) return process.env.ENTRYPOINT_PYTHON;
+  const venvDir = path.join(ENTRYPOINT_DIR, '.venv');
+  const candidates = process.platform === 'win32'
+    ? [path.join(venvDir, 'Scripts', 'python.exe'), path.join(venvDir, 'Scripts', 'python.bat'), 'py', 'python']
+    : [path.join(venvDir, 'bin', 'python3'), path.join(venvDir, 'bin', 'python'), 'python3', 'python'];
+  for (const candidate of candidates) {
+    if (candidate.includes(path.sep)) {
+      try {
+        if (fs.existsSync(candidate)) return candidate;
+      } catch (err) {
+        // ignore fs errors and keep searching
+      }
+    } else {
+      return candidate;
+    }
+  }
+  return 'python';
+}
+
+const PYTHON_BIN = detectPythonBin();
 // Security middlewares
 app.disable('x-powered-by');
 // Trust reverse proxies (like localtunnel) to get real client IP
@@ -360,152 +389,571 @@ function footprintToPolylines(geojson) {
   return out;
 }
 
+async function runCnnInference({ centerLat, centerLon, sessionDir, zoom = CNN_ZOOM, imgSize = CNN_IMG_SIZE, pad = CNN_PAD }) {
+  if (!CNN_ENABLE) return null;
+  if (!fs.existsSync(CNN_WEIGHTS)) {
+    console.warn(`[cnn] weights not found at ${CNN_WEIGHTS}; skipping inference`);
+    return null;
+  }
+  const args = ['-m', 'src.infer_cli', '--center-lat', String(centerLat), '--center-lon', String(centerLon), '--zoom', String(zoom), '--img-size', String(imgSize), '--pad', String(pad), '--weights', CNN_WEIGHTS];
+  let saveImagePath = null;
+  if (sessionDir) {
+    saveImagePath = path.join(sessionDir, 'cnn_input.png');
+    args.push('--save-image', saveImagePath);
+  }
+  let stdout = '';
+  let stderr = '';
+  let timedOut = false;
+  const child = spawn(PYTHON_BIN, args, {
+    cwd: ENTRYPOINT_DIR,
+    env: { ...process.env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    try { child.kill('SIGKILL'); } catch {}
+  }, CNN_TIMEOUT_MS);
+
+  return await new Promise((resolve, reject) => {
+    child.stdout.on('data', (d) => { stdout += d.toString(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    child.on('error', (err) => {
+      clearTimeout(timeout);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timeout);
+      if (timedOut) {
+        const err = new Error(`CNN inference timed out after ${CNN_TIMEOUT_MS}ms`);
+        err.stdout = stdout;
+        err.stderr = stderr;
+        return reject(err);
+      }
+      if (code !== 0) {
+        const err = new Error(`CNN inference failed (exit ${code})`);
+        err.stdout = stdout;
+        err.stderr = stderr;
+        return reject(err);
+      }
+      try {
+        const parsed = JSON.parse((stdout || '').trim() || '{}');
+        if (!parsed || !parsed.prediction) {
+          const err = new Error('CNN inference returned no prediction');
+          err.stdout = stdout;
+          err.stderr = stderr;
+          return reject(err);
+        }
+        let imageRelative = null;
+        let imageUrl = null;
+        if (saveImagePath && fs.existsSync(saveImagePath)) {
+          const rel = path.relative(SESSIONS_DIR, saveImagePath);
+          if (!rel.startsWith('..')) {
+            imageRelative = rel;
+            imageUrl = `/sessions/${rel.split(path.sep).join('/')}`;
+          }
+        }
+        resolve({
+          prediction: parsed.prediction,
+          bbox: parsed.bbox,
+          zoom: parsed.zoom,
+          imgSize: parsed.img_size,
+          pad: parsed.pad,
+          imageRelative,
+          imageUrl,
+          raw: parsed,
+        });
+      } catch (parseErr) {
+        parseErr.stdout = stdout;
+        parseErr.stderr = stderr;
+        return reject(parseErr);
+      }
+    });
+  });
+}
 // Find most-likely entrance by projecting nearest road point to bbox edge
+
 // GET /entrance?q=<address>
+
 // Returns: { center, bbox, roadPoint, entrance, candidates[], session artifacts }
+
 app.get('/entrance', async (req, res) => {
+
   try {
+
     const q = String(req.query.q || '').trim();
+
     if (!q) return res.status(400).json({ error: 'missing_query', message: 'Provide address with ?q=' });
+
     if (q.length > 256) return res.status(400).json({ error: 'query_too_long' });
 
+
+
     // Step 1: geocode robustly with fallback and footprint
+
     const geo = await geocodeAddress(q);
+
     if (!geo) return res.status(404).json({ error: 'not_found' });
+
     const { lat, lon, bbox: { south, west, north, east }, footprint = null, raw } = geo;
 
-    // Step 2: query nearby roads via Overpass
-    const overpassUrl = 'https://overpass-api.de/api/interpreter';
-    const ql = `[out:json][timeout:10];way(around:150,${lat},${lon})[highway];(._;>;);out geom;`;
-    let roadPoint = null;
-    try {
-      const opTimer = setTimeout(() => {}, 12000);
-      try {
-        const data = await httpJson(overpassUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'User-Agent': 'rishabh-piyush/1.0 (+https://github.com/VerisimilitudeX/rishabh-piyush-placeholder)'
-          },
-          body: new URLSearchParams({ data: ql }).toString(),
-          timeoutMs: 12000,
-        });
-        const ways = (data.elements || []).filter((e) => e.type === 'way' && Array.isArray(e.geometry) && e.geometry.length >= 2);
-        const polylines = ways.map((w) => w.geometry.map((g) => [g.lat, g.lon]));
-        const nearest = polylines.length ? nearestPointOnPolyline(lat, lon, polylines) : null;
-        if (nearest) roadPoint = { lat: nearest.lat, lon: nearest.lon };
-      } finally { clearTimeout(opTimer); }
-    } catch {
-      // ignore overpass errors; fall back below
-    }
 
-    // Step 3: derive entrance candidate
-    const bbox = { south, west, north, east };
-    let entrance = null;
-    let method = 'center_as_entrance';
-    const fpLines = footprint ? footprintToPolylines(footprint) : [];
-    if (roadPoint) {
-      if (fpLines.length) {
-        const p = nearestPointOnPolyline(roadPoint.lat, roadPoint.lon, fpLines);
-        if (p) { entrance = { lat: p.lat, lon: p.lon }; method = 'nearest_road_projection_polygon'; }
-      }
-      if (!entrance) { entrance = projectToBBoxEdge(roadPoint.lat, roadPoint.lon, bbox); method = 'nearest_road_projection_bbox'; }
-    } else {
-      if (fpLines.length) {
-        const p = nearestPointOnPolyline(lat, lon, fpLines);
-        if (p) { entrance = { lat: p.lat, lon: p.lon }; method = 'center_projection_polygon'; }
-      }
-      if (!entrance) { entrance = projectToBBoxEdge(lat, lon, bbox); method = 'center_projection_bbox'; }
-    }
 
-    if (!entrance) { entrance = { lat, lon }; method = 'center_fallback'; }
-    const distance_m = haversineMeters(lat, lon, entrance.lat, entrance.lon);
-
-    // Persist a session with a richer map
     const sessionId = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+
     const sessionDir = path.join(SESSIONS_DIR, sessionId);
+
     try { fs.mkdirSync(sessionDir, { recursive: true }); } catch {}
 
+
+
+    // Step 2: query nearby roads via Overpass
+
+    const overpassUrl = 'https://overpass-api.de/api/interpreter';
+
+    const ql = `[out:json][timeout:10];way(around:150,${lat},${lon})[highway];(._;>;);out geom;`;
+
+    let roadPoint = null;
+
+    try {
+
+      const opTimer = setTimeout(() => {}, 12000);
+
+      try {
+
+        const data = await httpJson(overpassUrl, {
+
+          method: 'POST',
+
+          headers: {
+
+            'Content-Type': 'application/x-www-form-urlencoded',
+
+            'User-Agent': 'rishabh-piyush/1.0 (+https://github.com/VerisimilitudeX/rishabh-piyush-placeholder)'
+
+          },
+
+          body: new URLSearchParams({ data: ql }).toString(),
+
+          timeoutMs: 12000,
+
+        });
+
+        const ways = (data.elements || []).filter((e) => e.type === 'way' && Array.isArray(e.geometry) && e.geometry.length >= 2);
+
+        const polylines = ways.map((w) => w.geometry.map((g) => [g.lat, g.lon]));
+
+        const nearest = polylines.length ? nearestPointOnPolyline(lat, lon, polylines) : null;
+
+        if (nearest) roadPoint = { lat: nearest.lat, lon: nearest.lon };
+
+      } finally { clearTimeout(opTimer); }
+
+    } catch {
+
+      // ignore overpass errors; fall back below
+
+    }
+
+
+
+    // Step 3: derive entrance candidates
+
+    const bbox = { south, west, north, east };
+
+    let entrance = null;
+
+    let method = 'center_as_entrance';
+
+    const fpLines = footprint ? footprintToPolylines(footprint) : [];
+
+    if (roadPoint) {
+
+      if (fpLines.length) {
+
+        const p = nearestPointOnPolyline(roadPoint.lat, roadPoint.lon, fpLines);
+
+        if (p) { entrance = { lat: p.lat, lon: p.lon }; method = 'nearest_road_projection_polygon'; }
+
+      }
+
+      if (!entrance) { entrance = projectToBBoxEdge(roadPoint.lat, roadPoint.lon, bbox); method = 'nearest_road_projection_bbox'; }
+
+    } else {
+
+      if (fpLines.length) {
+
+        const p = nearestPointOnPolyline(lat, lon, fpLines);
+
+        if (p) { entrance = { lat: p.lat, lon: p.lon }; method = 'center_projection_polygon'; }
+
+      }
+
+      if (!entrance) { entrance = projectToBBoxEdge(lat, lon, bbox); method = 'center_projection_bbox'; }
+
+    }
+
+
+
+    if (!entrance) { entrance = { lat, lon }; method = 'center_fallback'; }
+
+    const heuristicDistance = haversineMeters(lat, lon, entrance.lat, entrance.lon);
+
+    const heuristicEntrance = { lat: entrance.lat, lon: entrance.lon, method, distance_m: heuristicDistance };
+
+
+
+    let cnnEntrance = null;
+
+    let cnnDetails = null;
+
+    if (CNN_ENABLE) {
+
+      try {
+
+        const inference = await runCnnInference({ centerLat: lat, centerLon: lon, sessionDir });
+
+        if (inference && inference.prediction) {
+
+          const pred = inference.prediction;
+
+          const distanceCenter = haversineMeters(lat, lon, pred.lat, pred.lon);
+
+          const distanceHeuristic = haversineMeters(heuristicEntrance.lat, heuristicEntrance.lon, pred.lat, pred.lon);
+
+          cnnEntrance = {
+
+            lat: pred.lat,
+
+            lon: pred.lon,
+
+            method: 'cnn_resnet18',
+
+            distance_m: distanceCenter,
+
+            distance_to_heuristic_m: distanceHeuristic,
+
+            x_norm: pred.x_norm,
+
+            y_norm: pred.y_norm,
+
+            pixel_x: pred.pixel_x,
+
+            pixel_y: pred.pixel_y,
+
+          };
+
+          heuristicEntrance.distance_to_cnn_m = distanceHeuristic;
+
+          cnnDetails = {
+
+            bbox: inference.bbox,
+
+            zoom: inference.zoom,
+
+            imgSize: inference.imgSize,
+
+            pad: inference.pad,
+
+            imageUrl: inference.imageUrl,
+
+            raw: inference.raw,
+
+          };
+
+        }
+
+      } catch (err) {
+
+        console.warn('[cnn] inference failed:', err && (err.message || err));
+
+      }
+
+    }
+
+
+
+    const chosenEntrance = cnnEntrance || heuristicEntrance;
+
+    const candidates = [];
+
+    if (cnnEntrance) candidates.push({ ...cnnEntrance, score: 0.95, label: 'CNN entrance' });
+
+    if (heuristicEntrance) candidates.push({ ...heuristicEntrance, score: cnnEntrance ? 0.55 : 0.9, label: 'Heuristic projection' });
+
+
+
     const sessionJson = {
+
       sessionId,
+
       receivedAt: new Date().toISOString(),
+
       request: { method: req.method, path: req.path, originalUrl: req.originalUrl, ip: req.ip, query: req.query, headers: req.headers },
+
       result: {
+
         query: q,
+
         provider: raw && raw.__provider ? raw.__provider : 'nominatim',
+
         center: { lat, lon },
+
         bbox,
+
         footprint,
+
         roadPoint,
-        entrance: { ...entrance, method, distance_m },
-        candidates: [ { ...entrance, score: 0.9, label: 'Projected entrance' } ],
+
+        entrance: chosenEntrance,
+
+        heuristicEntrance,
+
+        cnnEntrance,
+
+        candidates,
+
+        cnn: cnnDetails,
+
+        raw,
+
       },
+
     };
+
     try { fs.writeFileSync(path.join(sessionDir, 'session.json'), JSON.stringify(sessionJson, null, 2)); } catch {}
 
-    // Build HTML map with markers
+
+
+    const mapData = {
+
+      center: { lat, lon },
+
+      bbox,
+
+      footprint,
+
+      roadPoint,
+
+      entrance: chosenEntrance,
+
+      heuristicEntrance,
+
+      cnnEntrance,
+
+      cnnOverlay: cnnDetails && cnnDetails.imageUrl ? { imageUrl: cnnDetails.imageUrl } : null,
+
+    };
+
+
+
     const html = `<!doctype html>
+
 <html lang="en">
+
 <head>
+
   <meta charset="utf-8" />
+
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Session ${sessionId} – Entrance Map</title>
+
+  <title>Session ${sessionId} - Entrance Map</title>
+
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
-  <style>html,body,#map{height:100%;margin:0;padding:0}</style>
+
+  <style>html,body,#map{height:100%;margin:0;padding:0}.cnn-pane{background:rgba(0,0,0,0.7);color:#fff;padding:10px 12px;border-radius:10px;font:12px/1.4 system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,0.35);} .cnn-pane img{display:block;margin-top:6px;width:180px;border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,0.45);} .legend{position:absolute;top:12px;right:12px;background:rgba(0,0,0,0.65);color:#fff;padding:10px 12px;border-radius:10px;font:12px/1.4 system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;max-width:240px;} .legend strong{display:block;margin-bottom:4px;font-size:14px;} .legend ul{margin:6px 0 0;padding:0 0 0 16px;}</style>
+
   <meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' data: blob: https://unpkg.com https://server.arcgisonline.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src * data: blob:;" />
+
   <meta name="robots" content="noindex" />
+
   <link rel="icon" href="data:," />
+
   </head>
+
 <body>
+
   <div id="map"></div>
+
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+
   <script>
-    const south = ${south};
-    const west = ${west};
-    const north = ${north};
-    const east = ${east};
-    const center = [${lat}, ${lon}];
-    const entrance = [${entrance.lat}, ${entrance.lon}];
-    ${roadPoint ? `const road = [${roadPoint.lat}, ${roadPoint.lon}];` : 'const road = null;'}
+
+    const data = ${JSON.stringify(mapData)};
 
     const map = L.map('map', { zoomControl: true });
-    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+
+    const imagery = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+
       attribution: 'Esri, Maxar, Earthstar Geographics, and the GIS User Community'
+
     }).addTo(map);
-    const footprint = ${JSON.stringify(footprint || null)};
-    if (footprint) {
-      const layer = L.geoJSON(footprint, { style: { color: '#1e90ff', weight: 2, fillOpacity: 0.15 } }).addTo(map);
-      try { map.fitBounds(layer.getBounds(), { padding: [20, 20] }); } catch { map.setView(center, 19); }
-    } else {
-      const bounds = L.latLngBounds([ [south, west], [north, east] ]);
-      map.fitBounds(bounds, { padding: [20, 20] });
+
+
+
+    const center = L.latLng(data.center.lat, data.center.lon);
+
+    const bounds = L.latLngBounds([[data.bbox.south, data.bbox.west], [data.bbox.north, data.bbox.east]]);
+
+    map.fitBounds(bounds, { padding: [24, 24] });
+
+
+
+    if (data.footprint) {
+
+      const layer = L.geoJSON(data.footprint, { style: { color: '#1e90ff', weight: 2, fillOpacity: 0.15 } }).addTo(map);
+
+      try { map.fitBounds(layer.getBounds(), { padding: [24, 24] }); } catch {}
+
     }
-    L.marker(center, { title: 'Center' }).addTo(map).bindPopup('Center');
-    if (road) L.marker(road, { title: 'Nearest road', icon: L.divIcon({className:'', html:'<div style="width:12px;height:12px;background:gold;border:2px solid #333;border-radius:50%"></div>'}) }).addTo(map).bindPopup('Nearest road point');
-    L.marker(entrance, { title: 'Entrance', icon: L.divIcon({className:'', html:'<div style="width:14px;height:14px;background:#e33;border:2px solid #600;border-radius:50%"></div>'}) }).addTo(map).bindPopup('Most likely entrance');
+
+
+
+    L.marker(center, { title: 'Geocoder center' }).addTo(map).bindPopup('Geocoder center');
+
+
+
+    if (data.roadPoint) {
+
+      L.marker([data.roadPoint.lat, data.roadPoint.lon], {
+
+        title: 'Nearest road',
+
+        icon: L.divIcon({ className: '', html: '<div style="width:12px;height:12px;background:gold;border:2px solid #333;border-radius:50%"></div>' })
+
+      }).addTo(map).bindPopup('Nearest road point');
+
+    }
+
+
+
+    const hasCnn = data.cnnEntrance && Number.isFinite(data.cnnEntrance.lat) && Number.isFinite(data.cnnEntrance.lon);
+
+    if (data.heuristicEntrance) {
+
+      const heurPoint = [data.heuristicEntrance.lat, data.heuristicEntrance.lon];
+
+      const delta = hasCnn && Number.isFinite(data.heuristicEntrance.distance_to_cnn_m) ? '<br/>&Delta; to CNN: ' + data.heuristicEntrance.distance_to_cnn_m.toFixed(1) + ' m' : '';
+
+      const sameAsCnn = hasCnn && Math.abs(data.cnnEntrance.lat - data.heuristicEntrance.lat) < 1e-6 && Math.abs(data.cnnEntrance.lon - data.heuristicEntrance.lon) < 1e-6;
+
+      if (!sameAsCnn) {
+
+        L.marker(heurPoint, {
+
+          title: 'Heuristic entrance',
+
+          icon: L.divIcon({ className: '', html: '<div style="width:14px;height:14px;background:#555;border:2px solid #fff;border-radius:50%"></div>' })
+
+        }).addTo(map).bindPopup('Heuristic entrance<br/>method: ' + data.heuristicEntrance.method + '<br/>distance to center: ' + Number(data.heuristicEntrance.distance_m || 0).toFixed(1) + ' m' + delta);
+
+      }
+
+    }
+
+
+
+    if (hasCnn) {
+
+      const cnnPoint = [data.cnnEntrance.lat, data.cnnEntrance.lon];
+
+      const msg = 'CNN entrance<br/>method: ' + (data.cnnEntrance.method || 'cnn') + '<br/>distance to center: ' + Number(data.cnnEntrance.distance_m || 0).toFixed(1) + ' m';
+
+      L.marker(cnnPoint, {
+
+        title: 'CNN entrance',
+
+        icon: L.divIcon({ className: '', html: '<div style="width:16px;height:16px;background:#e33;border:2px solid #600;border-radius:50%"></div>' })
+
+      }).addTo(map).bindPopup(msg);
+
+    } else if (data.heuristicEntrance) {
+
+      const heurPoint = [data.heuristicEntrance.lat, data.heuristicEntrance.lon];
+
+      const msg = 'Entrance<br/>method: ' + data.heuristicEntrance.method + '<br/>distance to center: ' + Number(data.heuristicEntrance.distance_m || 0).toFixed(1) + ' m';
+
+      L.marker(heurPoint, {
+
+        title: 'Entrance',
+
+        icon: L.divIcon({ className: '', html: '<div style="width:16px;height:16px;background:#e33;border:2px solid #600;border-radius:50%"></div>' })
+
+      }).addTo(map).bindPopup(msg);
+
+    }
+
+
+
+    if (data.cnnOverlay && data.cnnOverlay.imageUrl) {
+
+      const pane = L.control({ position: 'bottomleft' });
+
+      pane.onAdd = () => {
+
+        const div = L.DomUtil.create('div', 'cnn-pane');
+
+        div.innerHTML = '<strong>CNN input imagery</strong><br/><img src="' + data.cnnOverlay.imageUrl + '" alt="CNN input" />';
+
+        return div;
+
+      };
+
+      pane.addTo(map);
+
+    }
+
   </script>
- </body>
- </html>`;
+
+</body>
+
+</html>`;
+
     try { fs.writeFileSync(path.join(sessionDir, 'map.html'), html); } catch {}
 
+
+
     const mapUrl = `/sessions/${sessionId}/map.html`;
+
     return res.status(200).json({
+
       query: q,
+
       provider: raw && raw.__provider ? raw.__provider : 'nominatim',
+
       center: { lat, lon },
+
       bbox,
+
       roadPoint,
-      entrance: { ...entrance, method, distance_m },
-      candidates: [ { ...entrance, score: 0.9, label: 'Projected entrance' } ],
+
+      entrance: chosenEntrance,
+
+      heuristicEntrance,
+
+      cnnEntrance,
+
+      candidates,
+
+      cnn: cnnDetails,
+
       sessionId,
+
       sessionDir: `/sessions/${sessionId}/`,
+
       mapUrl,
+
     });
+
   } catch (e) {
+
     const isAbort = e && (e.name === 'AbortError' || e.code === 'ABORT_ERR');
+
     if (isAbort) return res.status(504).json({ error: 'timeout' });
+
     return res.status(500).json({ error: 'internal_error' });
+
   }
+
 });
 
 // Generic handler: respond "ping" for any route/method, echoing safe info
@@ -676,4 +1124,9 @@ async function geocodeAddress(query) {
 
   return null;
 }
+
+
+
+
+
 

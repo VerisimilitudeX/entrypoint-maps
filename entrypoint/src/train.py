@@ -34,23 +34,26 @@ def evaluate(model, loader, device, criterion, df_rows):
     total_loss = 0.0
     pixel_errs = []
     meter_errs = []
-    for (imgs, targets), row in zip(loader, df_rows):
+    rows = list(df_rows)
+    offset = 0
+    for imgs, targets in loader:
         imgs = imgs.to(device)
         targets = targets.to(device)
         preds = model(imgs)
         loss = criterion(preds, targets)
         total_loss += loss.item() * imgs.size(0)
 
-        # Convert to pixel errors and meter errors at the building latitude
         preds_np = preds.cpu().numpy()
         targets_np = targets.cpu().numpy()
-        for i in range(preds_np.shape[0]):
-            x_pred, y_pred = preds_np[i]
-            x_t, y_t = targets_np[i]
-            img_size = int(row["img_size_px"])
+        batch_rows = rows[offset: offset + preds_np.shape[0]]
+        offset += preds_np.shape[0]
+        for meta, pred, target in zip(batch_rows, preds_np, targets_np):
+            x_pred, y_pred = pred
+            x_t, y_t = target
+            img_size = int(meta["img_size_px"])
             px_err = np.sqrt(((x_pred - x_t)*img_size)**2 + ((y_pred - y_t)*img_size)**2)
             pixel_errs.append(px_err)
-            mpp = meters_per_pixel(row["center_lat"], int(row["zoom"]))
+            mpp = meters_per_pixel(meta["center_lat"], int(meta["zoom"]))
             meter_errs.append(px_err * mpp)
     avg_loss = total_loss / len(loader.dataset)
     return avg_loss, float(np.mean(pixel_errs)), float(np.mean(meter_errs))
@@ -78,8 +81,7 @@ def main():
     # Also keep the rows to compute meter errors
     import pandas as pd
     df = pd.read_csv(args.labels)
-    train_rows = df.iloc[train_ds.indices]
-    val_rows = df.iloc[val_ds.indices]
+    val_rows = df.iloc[val_ds.indices].to_dict('records')
 
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=2)
@@ -93,7 +95,7 @@ def main():
 
     for epoch in range(1, args.epochs+1):
         tr_loss = train_one_epoch(model, train_loader, device, criterion, optimizer)
-        val_loss, px_err, m_err = evaluate(model, val_loader, device, criterion, val_rows.itertuples(index=False))
+        val_loss, px_err, m_err = evaluate(model, val_loader, device, criterion, val_rows)
         print(f"Epoch {epoch:03d} | train {tr_loss:.4f} | val {val_loss:.4f} | avg px err {px_err:.2f} | avg meter err {m_err:.2f}")
         if val_loss < best_val:
             best_val = val_loss

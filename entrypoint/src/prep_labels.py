@@ -1,6 +1,7 @@
 import argparse
 import pandas as pd
 from geopy.geocoders import Nominatim
+from geopy.exc import GeocoderTimedOut, GeocoderServiceError
 from time import sleep
 
 def main():
@@ -16,15 +17,32 @@ def main():
     df = pd.read_csv(args.in_csv)
     # Expect columns: Building, Address, Entrance (lat, long)
     def parse_pair(s):
-        lat_str, lon_str = str(s).split(",")
-        return float(lat_str.strip()), float(lon_str.strip())
+        if not isinstance(s, str):
+            return None
+        parts = [p.strip() for p in str(s).split(",")]
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            return None
+        return float(parts[0]), float(parts[1])
 
     geocoder = Nominatim(user_agent="entrypoint_poc")
     rows = []
     for i, r in df.iterrows():
-        ent_lat, ent_lon = parse_pair(r["Entrance (lat, long)"])
+        parsed = parse_pair(r["Entrance (lat, long)"])
+        if parsed is None:
+            print(f"Warning: missing entrance lat/lon for '{r['Building']}', skipping")
+            continue
+        ent_lat, ent_lon = parsed
         # Geocode center from address as a proxy for building centroid
-        loc = geocoder.geocode(r["Address"])
+        loc = None
+        for attempt in range(3):
+            try:
+                loc = geocoder.geocode(r["Address"], timeout=20)
+            except (GeocoderTimedOut, GeocoderServiceError) as exc:
+                print(f"Warning: geocode attempt {attempt + 1} failed for '{r['Address']}': {exc}")
+                sleep(args.delay_s)
+                continue
+            if loc is not None:
+                break
         if loc is None:
             print(f"Warning: could not geocode '{r['Address']}', skipping")
             continue

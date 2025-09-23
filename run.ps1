@@ -89,7 +89,52 @@ if ($enableTunnel) {
   }
 }
 
+# Ensure Python virtualenv for CNN inference
+$entrypointDir = Join-Path $HERE "entrypoint"
+$venvDir = Join-Path $entrypointDir ".venv"
+if (-not (Test-Path $venvDir)) {
+  if (Get-Command py -ErrorAction SilentlyContinue) {
+    py -3 -m venv $venvDir
+  } elseif (Get-Command python -ErrorAction SilentlyContinue) {
+    python -m venv $venvDir
+  } else {
+    Write-Warning "Python 3 not found; CNN inference will be disabled."
+  }
+}
+
+$pythonBin = $null
+$pythonScripts = Join-Path $venvDir "Scripts"
+$pythonCandidate = Join-Path $pythonScripts "python.exe"
+if (Test-Path $pythonCandidate) {
+  $pythonBin = $pythonCandidate
+}
+
+if ($pythonBin) {
+  $sentinel = Join-Path $venvDir ".cnn_ready"
+  if (-not (Test-Path $sentinel)) {
+    & $pythonBin -m pip install --upgrade pip
+    Push-Location $entrypointDir
+    & $pythonBin -m pip install -r requirements.txt
+    & $pythonBin -m pip install -e ..
+    Pop-Location
+    '' | Out-File -FilePath $sentinel -Encoding ASCII
+  }
+  $env:ENTRYPOINT_PYTHON = $pythonBin
+} else {
+  Write-Warning "Could not prepare Python environment; CNN inference disabled."
+}
+
+if (-not $env:CNN_WEIGHTS -or [string]::IsNullOrWhiteSpace($env:CNN_WEIGHTS)) {
+  $env:CNN_WEIGHTS = Join-Path (Join-Path $entrypointDir "checkpoints") "best.pt"
+}
+if (-not (Test-Path $env:CNN_WEIGHTS)) {
+  Write-Warning "CNN weights not found at $($env:CNN_WEIGHTS); falling back to heuristics."
+}
 # Start server (dotenv in server.js will pick up .env)
 & $nodeBin (Join-Path $HERE 'server.js')
+
+
+
+
 
 

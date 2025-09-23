@@ -117,5 +117,45 @@ if grep -q '^ENABLE_TUNNEL=1' .env || [[ "${ENABLE_TUNNEL:-}" == "1" ]]; then
   fi
 fi
 
+# Ensure Python virtualenv for CNN inference
+PY_VENV="$HERE/entrypoint/.venv"
+if [[ ! -d "$PY_VENV" ]]; then
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -m venv "$PY_VENV"
+  elif command -v python >/dev/null 2>&1; then
+    python -m venv "$PY_VENV"
+  else
+    echo "warning: python3 not found; CNN inference will be disabled" >&2
+  fi
+fi
+
+PYTHON_BIN=""
+if [[ -d "$PY_VENV" ]]; then
+  if [[ -x "$PY_VENV/bin/python" ]]; then
+    PYTHON_BIN="$PY_VENV/bin/python"
+  elif [[ -x "$PY_VENV/bin/python3" ]]; then
+    PYTHON_BIN="$PY_VENV/bin/python3"
+  fi
+fi
+
+if [[ -n "$PYTHON_BIN" ]]; then
+  if [[ ! -f "$PY_VENV/.cnn_ready" ]]; then
+    "$PYTHON_BIN" -m pip install --upgrade pip
+    (cd "$HERE/entrypoint" && "$PYTHON_BIN" -m pip install -r requirements.txt)
+    (cd "$HERE/entrypoint" && "$PYTHON_BIN" -m pip install -e ..)
+    touch "$PY_VENV/.cnn_ready"
+  fi
+  export ENTRYPOINT_PYTHON="$PYTHON_BIN"
+else
+  echo "warning: could not prepare Python environment; CNN inference disabled" >&2
+fi
+
+if [[ -z "${CNN_WEIGHTS:-}" ]]; then
+  export CNN_WEIGHTS="$HERE/entrypoint/checkpoints/best.pt"
+fi
+if [[ ! -f "${CNN_WEIGHTS:-}" ]]; then
+  echo "warning: CNN weights not found at ${CNN_WEIGHTS:-}; falling back to heuristics" >&2
+fi
 # Run the server (dotenv in server.js will pick up .env)
 exec "$NODE_BIN" server.js
+
